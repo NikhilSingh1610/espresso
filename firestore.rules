@@ -1,0 +1,238 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // --- HELPER FUNCTIONS ---
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isOwner() {
+      return isSignedIn() && request.auth.uid == resource.data.uid;
+    }
+
+    function isNewDataOwner() {
+      return isSignedIn() && request.resource.data.uid == request.auth.uid;
+    }
+
+    // Check if user is Admin (reads user doc)
+    function isAdmin() {
+      return isSignedIn()
+        && exists(/databases/$(database)/documents/users/$(request.auth.uid))
+        && (
+          get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == 'admin'
+          || get(/databases/$(database)/documents/users/$(request.auth.uid)).data.isAdmin == true
+        );
+    }
+
+    function isExclusive() {
+      return isSignedIn()
+        && exists(/databases/$(database)/documents/users/$(request.auth.uid))
+        && get(/databases/$(database)/documents/users/$(request.auth.uid)).data.exclusive == true;
+    }
+
+    // --- RULES ---
+
+ 
+    match /posts/{postId} {
+      allow read: if isSignedIn();
+      // Prevent regular users from creating a post with `pinned: true`.
+      allow create: if isNewDataOwner() && (request.resource.data.pinned != true || isAdmin());
+
+      // Allow update if owner, admin, or if ONLY 'likes' field is changing.
+      // Additionally, only admins may change the `pinned` field.
+      allow update: if (
+                    (isOwner() || isAdmin())
+                    || (
+                      isSignedIn()
+                      && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['likes'])
+                      && (request.resource.data.likes is list)
+                    )
+                  )
+                  && (
+                    // If pinned is being changed, require admin. Otherwise allow.
+                    (request.resource.data.pinned == resource.data.pinned) || isAdmin()
+                  );
+      allow delete: if isOwner() || isAdmin();
+
+      match /replies/{replyId} {
+        allow read: if isSignedIn();
+        allow create: if isNewDataOwner() && (request.resource.data.text is string);
+        allow update, delete: if isOwner() || isAdmin();
+      }
+    }
+
+    match /news/{newsId} {
+      // Allow public read so users can see news even if auth is loading or they are logged out
+      allow read: if true;
+      allow write: if isAdmin();
+    }
+
+   
+    match /liveCricketMatches/{matchId} {
+      allow read: if true;
+      allow write: if isAdmin();
+    }
+    match /messages/{messageId} {
+      allow read: if isSignedIn();
+      allow create: if isNewDataOwner();
+      // Allow admins (and optionally the owner) to delete messages
+      allow delete: if isAdmin() || isOwner();
+    }
+
+    // ✉️ 4. ADMIN MESSAGES
+    match /adminMessages/{messageId} {
+      allow create: if isNewDataOwner()
+                    && (request.resource.data.text is string)
+                    && (request.resource.data.read == false || request.resource.data.read == null);
+
+      allow read: if isAdmin() || (isSignedIn() && resource.data.uid == request.auth.uid);
+      allow update, delete: if isAdmin();
+    }
+
+    // USER PROFILES (Optimized & Safe)
+    match /users/{userId} {
+      allow read: if isSignedIn();
+      allow write: if isAdmin()
+        || (
+          request.auth.uid == userId
+          && (
+             // Condition A: Creating a new profile
+             resource == null
+             // Condition B: Unsetting the nickname
+             || request.resource.data.get('nicknameKey', null) == null
+             // Condition C: Nickname NOT changing (Optimization: skips the extra read)
+             || request.resource.data.get('nicknameKey', null) == resource.data.get('nicknameKey', null)
+             // Condition D: Nickname IS changing -> Verify we own the NEW nickname doc
+             || get(/databases/$(database)/documents/nicknames/$(request.resource.data.nicknameKey)).data.uid == request.auth.uid
+          )
+          && (
+            // Avatar Policy: Prevent regular users from using the admin animated avatar
+            request.resource.data.get('avatar', null) == null
+            || request.resource.data.avatar.id != 'admin-animated'
+            || isExclusive()
+          )
+        );
+    }
+
+    //  6. NICKNAME REGISTRY (The Fix)
+    match /nicknames/{nick} {
+      allow read: if true;
+
+      // Allow creation if it doesn't exist
+      allow create: if isSignedIn() && request.resource.data.uid == request.auth.uid && resource == null;
+
+      // CRITICAL FIX: Allow the OWNER to update (overwrite) their own nickname.
+      // This allows 'retrying' the save operation if the previous attempt partially failed.
+      allow update: if isSignedIn() && resource.data.uid == request.auth.uid;
+
+      allow delete: if isSignedIn() && resource.data.uid == request.auth.uid || isAdmin();
+    }
+
+    // 📊 7. POLLS
+    match /polls/{pollId} {
+      allow read: if isSignedIn();
+      allow create, delete: if isAdmin();
+
+      match /votes/{voteId} {
+        allow read: if isSignedIn();
+        allow create: if isSignedIn()
+                      && request.auth.uid == voteId
+                      && request.resource.data.option is number;
+        allow update: if isSignedIn()
+                      && request.auth.uid == voteId
+                      && request.resource.data.option is number
+                      && request.resource.data.option == resource.data.option;
+        allow delete: if isAdmin() || (request.auth.uid == voteId);
+      }
+    }
+
+    // 🏆 8. RANK VOTES
+    match /rankVotes/{category}/votes/{voteId} {
+      allow read: if isSignedIn();
+      allow create: if isSignedIn() && request.auth.uid == voteId && (request.resource.data.choice is string);
+      allow update: if isSignedIn() && request.auth.uid == voteId && (request.resource.data.choice is string);
+      allow delete: if isAdmin() || (request.auth.uid == voteId);
+
+    }
+
+    // 🔫 9. ARCHERY GAME (shots & scores)
+    // Clients can publish shot events; scoring is authoritative server-side via Cloud Function.
+    match /archery_shots/{shotId} {
+      allow create: if isSignedIn()
+        && request.resource.data.playerId == request.auth.uid
+        && request.resource.data.vx is number
+        && request.resource.data.vy is number
+        && request.resource.data.x is number
+        && request.resource.data.y is number
+        && request.resource.data.ts is timestamp
+        && (request.resource.data.power is number || request.resource.data.power == null)
+        && (request.resource.data.color is string || request.resource.data.color == null);
+
+      // allow clients to read recent shots for visual sync
+      allow read: if isSignedIn();
+      allow update, delete: if false;
+    }
+
+    // Leaderboard: read only for clients. Server (Cloud Functions) writes authorized results.
+    match /archery_scores/{userId} {
+      allow read: if isSignedIn();
+      // Only server-side logic (admin SDK / Cloud Function) or admins may write
+      allow create, update, delete: if isAdmin();
+    }
+
+    // Optional: verifications generated by server for audit / debugging
+    match /archery_verified/{docId} {
+      allow read: if isSignedIn();
+      allow create: if isAdmin();
+      allow update, delete: if isAdmin();
+    }
+
+    // 🎮 10. ONLINE TIC TAC TOE
+    match /ticTacToeChallenges/{challengeId} {
+      allow read: if isSignedIn()
+                  && (resource.data.fromUid == request.auth.uid || resource.data.toUid == request.auth.uid);
+
+      allow create: if isSignedIn()
+                    && request.resource.data.fromUid == request.auth.uid
+                    && request.resource.data.toUid is string
+                    && request.resource.data.status == 'pending';
+ko
+      allow update: if isSignedIn()
+                    && (
+                      resource.data.fromUid == request.auth.uid
+                      || resource.data.toUid == request.auth.uid
+                    )
+                    && request.resource.data.fromUid == resource.data.fromUid
+                    && request.resource.data.toUid == resource.data.toUid
+                    && request.resource.data.status in ['pending', 'accepted', 'declined', 'cancelled'];
+
+      allow delete: if false;
+    }
+
+    match /ticTacToeGames/{gameId} {
+      allow read: if isSignedIn()
+                  && (resource.data.xUid == request.auth.uid || resource.data.oUid == request.auth.uid);
+
+      allow create: if isSignedIn()
+                    && (request.resource.data.xUid == request.auth.uid || request.resource.data.oUid == request.auth.uid)
+                    && request.resource.data.board is list
+                    && request.resource.data.board.size() == 9
+                    && request.resource.data.turn in ['X', 'O']
+                    && request.resource.data.status in ['playing', 'finished'];
+
+      allow update: if isSignedIn()
+                    && (resource.data.xUid == request.auth.uid || resource.data.oUid == request.auth.uid)
+                    && request.resource.data.xUid == resource.data.xUid
+                    && request.resource.data.oUid == resource.data.oUid
+                    && request.resource.data.board is list
+                    && request.resource.data.board.size() == 9
+                    && request.resource.data.turn in ['X', 'O']
+                    && request.resource.data.status in ['playing', 'finished']
+                    && (request.resource.data.winner == null || request.resource.data.winner in ['X', 'O', 'draw']);
+
+      allow delete: if false;
+    }
+
+  }
+}
