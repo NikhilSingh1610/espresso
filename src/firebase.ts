@@ -6,14 +6,7 @@ import { getAuth } from 'firebase/auth';
 import { getStorage } from 'firebase/storage';
 
 const firebaseConfig = {
-  apiKey: "AIzaSyBgaVkGbbBb6jcjnaD9w6YSklis94YIuJk",
-  authDomain: "espresso-60c5a.firebaseapp.com",
-  databaseURL: "https://espresso-60c5a-default-rtdb.firebaseio.com",
-  projectId: "espresso-60c5a",
-  storageBucket: "espresso-60c5a.firebasestorage.app",
-  messagingSenderId: "725804049380",
-  appId: "1:725804049380:web:abf9aa9c9dc8eea2231df1",
-  measurementId: "G-9D5VYLYKP4"
+
 };
 
 
